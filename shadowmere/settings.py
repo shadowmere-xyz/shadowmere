@@ -28,7 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.getenv("SECRET_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.getenv("DEBUG", False)
+DEBUG = os.getenv("DEBUG", "").lower() in ("1", "true")
 
 SHADOWTEST_SERVERS = [
     url.strip()
@@ -293,9 +293,6 @@ if not DEBUG and os.getenv("SENTRY_DSN"):
         # of transactions for performance monitoring.
         # We recommend adjusting this value in production.
         traces_sample_rate=0.01,
-        # If you wish to associate users to errors (assuming you are using
-        # django.contrib.auth) you may enable sending PII data.
-        send_default_pii=True,
     )
 
 RATELIMIT_ENABLE = False
