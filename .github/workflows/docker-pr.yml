@@ -27,3 +27,7 @@ jobs:
         run: |
           docker run --rm --entrypoint python shadowmere:${{ github.sha }} \
             -c "from gunicorn.util import load_class; load_class('gevent'); print('gevent worker loads ok')"
+      - name: Smoke test production settings
+        run: |
+          docker run --rm -e SECRET_KEY=whatever -e SENTRY_DSN=https://public@o0.ingest.sentry.io/0 \
+            shadowmere:${{ github.sha }} python manage.py check
