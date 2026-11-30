@@ -34,3 +34,9 @@ jobs:
         env:
           DEBUG: True
           SECRET_KEY: whatever
+      - name: Check production settings load
+        run: |
+          python manage.py check
+        env:
+          SECRET_KEY: whatever
+          SENTRY_DSN: https://public@o0.ingest.sentry.io/0
