@@ -10,14 +10,21 @@ from django.db.models.functions import Coalesce
 from django.utils.timezone import now
 from huey import crontab
 from huey.contrib.djhuey import db_periodic_task
-from requests.exceptions import SSLError, ConnectionError, ReadTimeout
+from requests.exceptions import RequestException
 
 from proxylist.base64_decoder import decode_base64
-from proxylist.models import Proxy, Subscription, get_sip002
-from proxylist.proxy import update_proxy_status, get_proxy_location
+from proxylist.models import (
+    Proxy,
+    Subscription,
+    get_blacklisted_hosts,
+    get_host,
+    get_sip002,
+)
+from proxylist.proxy import ShadowtestError, get_proxy_location, update_proxy_status
 
 CONCURRENT_CHECKS = 300
 SUBSCRIPTION_TIMEOUT_SECONDS = 60
+CONNECTIVITY_TIMEOUT_SECONDS = 10
 LOW_QUALITY_THRESHOLD = 0.2
 
 log = logging.getLogger("django")
@@ -88,8 +95,11 @@ PROXY_UPDATE_FIELDS = [
 
 def _check_connectivity() -> bool:
     try:
-        req = requests.get("https://clients3.google.com/generate_204")
-    except (SSLError, ConnectionError, ReadTimeout):
+        req = requests.get(
+            "https://clients3.google.com/generate_204",
+            timeout=CONNECTIVITY_TIMEOUT_SECONDS,
+        )
+    except RequestException:
         log.error(
             "The Shadowmere host is having connection issues. Skipping test cycle.",
             extra=_task_extra(),
@@ -104,9 +114,19 @@ def _check_connectivity() -> bool:
     return True
 
 
+def _update_proxy_status_or_log(proxy: Proxy) -> None:
+    try:
+        update_proxy_status(proxy)
+    except Exception as e:
+        log.exception(
+            "Unexpected error checking proxy",
+            extra=_task_extra(proxy_id=proxy.id, error=f"{e}"),
+        )
+
+
 def _run_proxy_checks(proxies: list[Proxy]) -> None:
     with ThreadPoolExecutor(max_workers=CONCURRENT_CHECKS) as executor:
-        executor.map(update_proxy_status, proxies)
+        executor.map(_update_proxy_status_or_log, proxies)
     log.info("Proxies statuses checked. Saving new status now.", extra=_task_extra())
 
 
@@ -220,7 +240,14 @@ def _collect_candidate_urls(subscriptions) -> set[str]:
             subscription.error_message = f"{e}"
             subscription.alive = False
         subscription.save()
-    return candidate_urls
+    return _without_blacklisted(candidate_urls)
+
+
+def _without_blacklisted(urls: set[str]) -> set[str]:
+    # Proxy.save() doesn't run the field validators, so the blacklist has to be
+    # applied here. Doing it before testing also avoids needless checks.
+    blacklisted_hosts = get_blacklisted_hosts()
+    return {url for url in urls if get_host(url) not in blacklisted_hosts}
 
 
 def _test_candidate_urls(candidate_urls: set[str]) -> list[Proxy | None]:
@@ -284,7 +311,14 @@ def extract_sip002_url(line: str) -> str | None:
 
 
 def test_and_create_proxy(url: str) -> Proxy | None:
-    location = get_proxy_location(url)
+    try:
+        location = get_proxy_location(url)
+    except ShadowtestError:
+        log.error(
+            "Shadowtest is experiencing issues. Skipping candidate proxy",
+            extra=_task_extra(address=url),
+        )
+        return None
     if location is None or location == "unknown":
         return None
     return Proxy(url=url)

@@ -5,8 +5,10 @@ from django.core.cache import cache
 from django.test import TestCase
 from requests.exceptions import ConnectionError, ReadTimeout, SSLError
 
-from proxylist.models import Proxy
+from proxylist.models import BlackListHost, Proxy, Subscription, get_host
+from proxylist.proxy import ShadowtestError
 from proxylist.tasks import (
+    CONNECTIVITY_TIMEOUT_SECONDS,
     PROXY_UPDATE_FIELDS,
     _check_connectivity,
     _current_task_name,
@@ -70,6 +72,7 @@ class CheckConnectivityTest(TestCase):
     def test_returns_true_on_204_status(self, mock_get):
         mock_get.return_value = self._make_response(204)
         assert _check_connectivity() is True
+        assert mock_get.call_args.kwargs["timeout"] == CONNECTIVITY_TIMEOUT_SECONDS
 
     @patch("proxylist.tasks.requests.get", side_effect=SSLError())
     def test_logs_error_on_exception(self, _):
@@ -99,6 +102,23 @@ class RunProxyChecksTest(TestCase):
         with self.assertLogs("django", level="INFO") as cm:
             _run_proxy_checks([])
         assert any("Proxies statuses checked" in r.getMessage() for r in cm.records)
+
+
+    def test_logs_unexpected_errors_and_checks_the_rest(self):
+        proxies = [Mock(spec=Proxy, id=1), Mock(spec=Proxy, id=2)]
+        checked = []
+
+        def fake_update(proxy):
+            if proxy.id == 1:
+                raise ValueError("boom")
+            checked.append(proxy.id)
+
+        with patch("proxylist.tasks.update_proxy_status", side_effect=fake_update):
+            with self.assertLogs("django", level="ERROR") as cm:
+                _run_proxy_checks(proxies)
+
+        assert checked == [2]
+        assert [r.proxy_id for r in cm.records] == [1]
 
 
 class PersistProxyUpdatesTest(TestCase):
@@ -316,6 +336,78 @@ class PollSubscriptionsDeduplicationTest(TestCase):
         assert Proxy.objects.filter(url=self.UNIQUE_URL_1).exists()
         assert Proxy.objects.filter(url=self.UNIQUE_URL_2).exists()
         assert Proxy.objects.filter(url=self.DB_URL).count() == 1
+
+
+class PollSubscriptionsFilteringTest(TestCase):
+    GOOD_URL = "ss://YWVzLTI1Ni1nY206cGFzcw@10.0.0.1:8388"
+
+    def setUp(self):
+        Subscription.objects.create(url="https://example.com/sub.txt")
+
+    def _poll(self, urls, location):
+        response = Mock(status_code=200)
+        response.iter_lines.return_value = [url.encode() for url in urls]
+
+        def fake_update(proxy):
+            proxy.location = "Mocked Location"
+
+        with (
+            patch("proxylist.tasks.requests.get", return_value=response),
+            patch("proxylist.tasks.get_proxy_location", side_effect=location) as mock,
+            patch("proxylist.models.update_proxy_status", side_effect=fake_update),
+        ):
+            poll_subscriptions()
+        return {c.args[0] for c in mock.call_args_list}
+
+    def test_blacklisted_hosts_are_not_tested_or_saved(self):
+        for host in ("10.0.0.2", "Bad.example.com", "[2607:f8b0::200e]"):
+            BlackListHost.objects.create(host=host)
+        credentials = "ss://YWVzLTI1Ni1nY206cGFzcw"
+
+        tested = self._poll(
+            [
+                self.GOOD_URL,
+                f"{credentials}@10.0.0.2:8388",
+                f"{credentials}@BAD.example.com:8388",
+                f"{credentials}@bad.example.com:8388/ #tag",
+                f"{credentials}@[2607:f8b0::200e]:8388",
+            ],
+            location=lambda url: {"Location": "Tokyo"},
+        )
+
+        self.assertEqual(tested, {self.GOOD_URL})
+        self.assertEqual(
+            list(Proxy.objects.values_list("url", flat=True)), [self.GOOD_URL]
+        )
+
+    def test_one_failing_check_does_not_discard_the_others(self):
+        failing_url = "ss://YWVzLTI1Ni1nY206cGFzcw@10.0.0.9:8388"
+
+        def location(url):
+            if url == failing_url:
+                raise ShadowtestError()
+            return {"Location": "Tokyo"}
+
+        self._poll([failing_url, self.GOOD_URL], location=location)
+
+        self.assertEqual(
+            list(Proxy.objects.values_list("url", flat=True)), [self.GOOD_URL]
+        )
+
+
+class GetHostTest(TestCase):
+    def test_extracts_lowercased_host(self):
+        for url, host in {
+            "ss://abc@1.2.3.4:8388": "1.2.3.4",
+            "ss://abc@Example.COM:8388": "example.com",
+            "ss://abc@[2607:F8B0::200e]:8388": "[2607:f8b0::200e]",
+            "ss://aes-256-gcm:p@ss@example.com:8388": "example.com",
+            "ss://abc@example.com": "",
+            "ss://abc": "",
+            "": "",
+        }.items():
+            with self.subTest(url=url):
+                self.assertEqual(get_host(url), host)
 
 
 class DecodeLineTest(TestCase):
