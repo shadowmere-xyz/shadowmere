@@ -6,9 +6,7 @@ from itertools import cycle
 import requests
 from django.core.cache import caches
 from django.utils.timezone import now
-from requests import ReadTimeout
-from requests.exceptions import InvalidJSONError, SSLError
-from urllib3.exceptions import MaxRetryError
+from requests.exceptions import InvalidJSONError, RequestException
 
 from shadowmere.settings import CACHE_LOCATION_SECONDS, SHADOWTEST_SERVERS
 
@@ -21,6 +19,10 @@ location_cache = caches["proxy_location"]
 # Sentinel cached for addresses that resolve to no location, so dead proxies are
 # not re-tested on every cycle within the cache window.
 NO_LOCATION = "__no_location__"
+
+# (connect, read). Shadowtest allows 30 seconds per proxy test by default, so the
+# read timeout must stay above that to receive its answer for slow proxies.
+SHADOWTEST_TIMEOUT_SECONDS = (10, 60)
 
 
 class ShadowtestError(Exception):
@@ -47,8 +49,12 @@ def get_proxy_location(proxy_url):
         r = None
         try:
             shadowtest_url = next(shadowtest_iterator)
-            r = requests.post(shadowtest_url, data={"address": proxy_url})
-        except (SSLError, ReadTimeout, MaxRetryError) as e:
+            r = requests.post(
+                shadowtest_url,
+                data={"address": proxy_url},
+                timeout=SHADOWTEST_TIMEOUT_SECONDS,
+            )
+        except RequestException as e:
             log.error(
                 f"Error connecting to Shadowtest: {e}",
                 extra={"source": "get_proxy_location", "address": proxy_url},

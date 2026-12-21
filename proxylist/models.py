@@ -41,16 +41,28 @@ def validate_proxy_can_connect(value) -> None:
         )
 
 
+def get_host(sip002_url: str) -> str:
+    """Return the lowercased host of a SIP002 URL, or "" if there is none."""
+    if "@" not in sip002_url:
+        return ""
+    server = re.match(r"(.*):\d+", sip002_url.rsplit("@", 1)[1])
+    return server[1].lower() if server else ""
+
+
+def get_blacklisted_hosts() -> set[str]:
+    return {
+        host.strip().lower()
+        for host in BlackListHost.objects.values_list("host", flat=True)
+    }
+
+
 def validete_proxy_is_not_blacklisted(value) -> None:
-    sip002 = get_sip002(instance_url=value)
-    if "@" in sip002:
-        server_and_port = sip002.split("@")[1]
-        server = re.findall(r"^(.*):\d+$", server_and_port)
-        if server and BlackListHost.objects.filter(host=server[0]).exists():
-            raise ValidationError(
-                "This host is blacklisted",
-                params={"value": value},
-            )
+    host = get_host(get_sip002(instance_url=value))
+    if host and host in get_blacklisted_hosts():
+        raise ValidationError(
+            "This host is blacklisted",
+            params={"value": value},
+        )
 
 
 def proxy_validator(value) -> None:

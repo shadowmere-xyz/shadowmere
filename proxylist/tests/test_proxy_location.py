@@ -2,10 +2,20 @@ from unittest.mock import Mock, patch
 
 from django.core.cache import caches
 from django.test import TestCase
-from requests.exceptions import InvalidJSONError
+from requests.exceptions import (
+    ConnectionError,
+    ConnectTimeout,
+    InvalidJSONError,
+    ReadTimeout,
+)
 
 from proxylist import proxy as proxy_module
-from proxylist.proxy import NO_LOCATION, get_proxy_location
+from proxylist.proxy import (
+    NO_LOCATION,
+    SHADOWTEST_TIMEOUT_SECONDS,
+    ShadowtestError,
+    get_proxy_location,
+)
 
 LOCATION_PAYLOAD = {"Location": "Amsterdam", "CountryCode": "NL", "IPAddress": "1.2.3.4"}
 
@@ -70,6 +80,37 @@ class GetProxyLocationCacheTest(TestCase):
         digest = hashlib.sha256(proxy_url.encode("utf-8", errors="ignore")).hexdigest()
         cache_key = f"proxy_location:{digest}"
         self.assertEqual(caches["proxy_location"].get(cache_key), NO_LOCATION)
+
+
+@patch("proxylist.proxy.time.sleep")
+@patch("proxylist.proxy.requests.post")
+class GetProxyLocationRequestErrorsTest(TestCase):
+    URL = "ss://proxy@1.2.3.4:8388"
+
+    def setUp(self):
+        caches["proxy_location"].clear()
+
+    def test_sets_a_timeout(self, mock_post, _):
+        mock_post.return_value = _response(200, LOCATION_PAYLOAD)
+        get_proxy_location(self.URL)
+        self.assertEqual(
+            mock_post.call_args.kwargs["timeout"], SHADOWTEST_TIMEOUT_SECONDS
+        )
+
+    def test_retries_after_connection_errors_and_timeouts(self, mock_post, _):
+        for error in (ConnectionError(), ConnectTimeout(), ReadTimeout()):
+            with self.subTest(error=type(error).__name__):
+                caches["proxy_location"].clear()
+                mock_post.reset_mock()
+                mock_post.side_effect = [error, _response(200, LOCATION_PAYLOAD)]
+                self.assertEqual(get_proxy_location(self.URL), LOCATION_PAYLOAD)
+                self.assertEqual(mock_post.call_count, 2)
+
+    def test_raises_shadowtest_error_when_retries_run_out(self, mock_post, _):
+        mock_post.side_effect = ConnectionError()
+        with self.assertRaises(ShadowtestError):
+            get_proxy_location(self.URL)
+        self.assertEqual(mock_post.call_count, 5)
 
 
 class LocationCacheIsolationTest(TestCase):
