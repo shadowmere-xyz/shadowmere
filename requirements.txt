@@ -14,7 +14,7 @@ gunicorn==27.0.1
 huey==3.5.5
 humanfriendly==10.1
 packaging==26.4
-prometheus-client==0.26.0
+prometheus-client==0.27.0
 prompt-toolkit==3.0.53
 psycopg2-binary==2.9.13
 Pillow==13.0.0
